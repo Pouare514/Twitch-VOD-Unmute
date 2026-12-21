@@ -25,9 +25,23 @@
     workers: {} // v1.4 : snapshots cumulés reçus des workers IVS hookés
   };
 
-  // URL du patch worker (posée par le bridge en localStorage + event).
+  // URL du patch worker (posée par le bridge en attribut DOM + localStorage + event).
   var workerPatchUrl = null;
-  try { workerPatchUrl = localStorage.getItem('tvu_patch_url') || null; } catch (e) {}
+  function readPatchUrl() {
+    try {
+      var el = document.documentElement;
+      var attr = el && el.getAttribute('data-tvu-patch-url');
+      if (attr) { workerPatchUrl = attr; return; }
+    } catch (e) {}
+    try { workerPatchUrl = localStorage.getItem('tvu_patch_url') || null; } catch (e) {}
+  }
+  readPatchUrl();
+  if (!workerPatchUrl) {
+    try {
+      setTimeout(readPatchUrl, 0);
+      setTimeout(readPatchUrl, 250);
+    } catch (e) {}
+  }
 
   // Exposé en lecture directe monde MAIN (diagnostic console).
   // Fusionne les compteurs MAIN + workers (le HLS passe par le worker IVS).
@@ -64,7 +78,13 @@
 
   // ---------- Timeline VOD (v1.5) ----------
   // Carte des plages mutées/récupérées, persistée par VOD, affichée en HUD.
-  state.timeline = { vodId: null, duration: 0, groups: [], failed: {}, bases: [], bestBase: null };
+  function tvuEmptyTimeline(vodId) {
+    return {
+      vodId: vodId || null, duration: 0, groups: [], failed: {},
+      bases: [], bestBase: null, bestExt: null, bestInit: null
+    };
+  }
+  state.timeline = tvuEmptyTimeline(null);
   var lastPersist = 0;
 
   function tvuVodId() {
@@ -74,19 +94,32 @@
     } catch (e) { return null; }
   }
 
+  function tvuBaseScore(b) {
+    if (!b) return -1;
+    if (b.indexOf('/chunked/') !== -1) return 100000;
+    var m = /\/(\d{3,4})p(\d+)\//.exec(b);
+    if (m) return parseInt(m[1], 10) * 100 + (parseInt(m[2], 10) || 0);
+    if (b.indexOf('/audio_only/') !== -1) return 1;
+    return 0;
+  }
+
   function mergeTimeline(d) {
     var T = state.timeline;
     var vid = tvuVodId();
     if (!vid) return;
     if (T.vodId !== vid) {
-      state.timeline = T = { vodId: vid, duration: 0, groups: [], failed: {}, bases: [], bestBase: null };
+      state.timeline = T = tvuEmptyTimeline(vid);
     }
     var changed = false;
     if (d.total && d.total > T.duration) { T.duration = d.total; changed = true; }
-    if (d.base && T.bases.indexOf(d.base) === -1) {
-      T.bases.push(d.base);
-      changed = true;
-      if (!T.bestBase || d.base.indexOf('/chunked/') !== -1) T.bestBase = d.base;
+    if (d.base) {
+      if (T.bases.indexOf(d.base) === -1) { T.bases.push(d.base); changed = true; }
+      if (!T.bestBase || tvuBaseScore(d.base) > tvuBaseScore(T.bestBase)) {
+        T.bestBase = d.base;
+        if (d.ext) T.bestExt = d.ext;
+        T.bestInit = d.init || null;
+        changed = true;
+      }
     }
     if (d.ranges && d.ranges.length && !T.groups.length) { T.groups = d.ranges; changed = true; }
     if (d.failed) {
@@ -602,30 +635,50 @@
   }
 
   // Fetch parallélisé d'une plage (retourne bufs ordonnés + index OK).
-  function tvuFetchRange(base, a, b, tick) {
-    var urls = [];
-    for (var k = a; k <= b; k++) urls.push(base + k + '.ts');
-    var total = urls.length;
+  // Gère MPEG-TS et fMP4 (init-*.mp4 + fragments N.mp4), avec repli -unmuted.
+  function tvuFetchRange(base, a, b, tick, ext, initUri) {
+    ext = String(ext || 'ts').replace(/^\./, '');
+    var total = b - a + 1;
     var parts = new Array(total).fill(null);
     var done = 0, ok = 0, skip = 0, next = 0;
+    function fetchOne(k) {
+      var root = base + k;
+      var cands = [root + '.' + ext, root + '-unmuted.' + ext];
+      function tryAt(j) {
+        if (j >= cands.length) return Promise.resolve(null);
+        return fetch(cands[j], { method: 'GET', credentials: 'omit', cache: 'no-store' }).then(function (r) {
+          if (r.ok) return r.arrayBuffer();
+          return tryAt(j + 1);
+        }).catch(function () { return tryAt(j + 1); });
+      }
+      return tryAt(0);
+    }
     function worker() {
       if (next >= total) return Promise.resolve();
       var i = next++;
-      return fetch(urls[i], { method: 'GET', credentials: 'omit', cache: 'no-store' }).then(function (r) {
-        if (r.ok) return r.arrayBuffer().then(function (buf) { parts[i] = buf; ok++; });
-        skip++;
+      var k = a + i;
+      return fetchOne(k).then(function (buf) {
+        if (buf) { parts[i] = buf; ok++; } else { skip++; }
       }).catch(function () { skip++; }).then(function () {
         done++;
         if (tick && (done % 2 === 0 || done === total)) tick(done, total, ok, skip);
         return worker();
       });
     }
+    var initPromise = (ext === 'mp4' && initUri)
+      ? fetch(base + initUri, { method: 'GET', credentials: 'omit', cache: 'no-store' })
+          .then(function (r) { return r.ok ? r.arrayBuffer() : null; })
+          .catch(function () { return null; })
+      : Promise.resolve(null);
     var pool = [];
     for (var w = 0; w < Math.min(4, total); w++) pool.push(worker());
     return Promise.all(pool).then(function () {
-      var bufs = [], okIdx = [];
-      for (var j = 0; j < parts.length; j++) if (parts[j]) { bufs.push(parts[j]); okIdx.push(a + j); }
-      return { bufs: bufs, okIdx: okIdx, done: done, ok: ok, skip: skip, total: total };
+      return initPromise.then(function (initBuf) {
+        var bufs = [], okIdx = [];
+        if (initBuf && ext === 'mp4') bufs.push(initBuf);
+        for (var j = 0; j < parts.length; j++) if (parts[j]) { bufs.push(parts[j]); okIdx.push(a + j); }
+        return { bufs: bufs, okIdx: okIdx, done: done, ok: ok, skip: skip, total: total };
+      });
     });
   }
 
@@ -650,21 +703,23 @@
     if (!vodId || T.vodId !== vodId || a == null || b == null || !base) return;
     tvuDlRunning = true;
     if (btn) { btn.disabled = true; btn.textContent = 'Envoi…'; }
-    var filename = 'tvu-' + vodId + '-' + a + '-' + b + '.ts';
+    var ext = String(T.bestExt || T.ext || 'ts').replace(/^\./, '');
+    var initUri = T.bestInit || T.init || (ext === 'mp4' ? 'init-0.mp4' : null);
+    var filename = 'tvu-' + vodId + '-' + a + '-' + b + '.' + ext;
     var total = b - a + 1;
     tvuSetDl({ state: 'run', done: 0, total: total, ok: 0, skip: 0, filename: filename });
     tvuFetchRange(base, a, b, function (done, tot2, ok, skip) {
       tvuSetDl({ state: 'run', done: done, total: tot2, ok: ok, skip: skip, filename: filename });
-    }).then(function (fr) {
+    }, ext, initUri).then(function (fr) {
       tvuDlRunning = false;
-      if (!fr.bufs.length) {
+      if (!fr.ok) {
         tvuSetDl({ state: 'error', done: fr.done, total: fr.total, ok: 0, skip: fr.skip, filename: filename, message: 'Originaux purgés (403) — rien de récupérable' });
         tvuPanelDirty = true;
         tvuRenderPanel();
         return;
       }
       try {
-        var blob = new Blob(fr.bufs, { type: 'video/mp2t' });
+        var blob = new Blob(fr.bufs, { type: ext === 'mp4' ? 'video/mp4' : 'video/mp2t' });
         var url = URL.createObjectURL(blob);
         var link = document.createElement('a');
         link.href = url;
@@ -697,7 +752,7 @@
     } else if (d && d.state === 'error') {
       tvuDropFoot.textContent = '✕ ' + (d.message || 'Échec du téléchargement.');
     } else {
-      tvuDropFoot.textContent = 'Fichiers .ts fusionnés — lisibles dans VLC.';
+      tvuDropFoot.textContent = 'Fichiers .ts/.mp4 fusionnés — lisibles dans VLC.';
     }
   }
 
@@ -737,7 +792,7 @@
         tvuLastPath = location.pathname;
         tvuUnmount();
         tvuPlayerRoot = null;
-        state.timeline = { vodId: null, duration: 0, groups: [], failed: {}, bases: [], bestBase: null };
+        state.timeline = tvuEmptyTimeline(null);
         tvuPanelDirty = true;
       }
       var T = state.timeline;
@@ -793,14 +848,19 @@
     if (e.detail && typeof e.detail.workerPatchUrl === 'string') {
       workerPatchUrl = e.detail.workerPatchUrl;
       try { localStorage.setItem('tvu_patch_url', workerPatchUrl); } catch (ign) {}
+      try {
+        if (document.documentElement) {
+          document.documentElement.setAttribute('data-tvu-patch-url', workerPatchUrl);
+        }
+      } catch (ign) {}
     }
   });
 
 
   // v1.3 : un log unique même sans debug, pour prouver l'armement dans la console.
   // Version exposée (vérifiable en console : window.__TVU_VERSION__).
-  try { window.__TVU_VERSION__ = '1.0.0'; window.__TVU_BUILD__ = 7; } catch (e) {}
-  console.log('[TVU] v1.0.0 b7 — hook actif, en attente de playlists .m3u8…');
+  try { window.__TVU_VERSION__ = '1.0.1'; window.__TVU_BUILD__ = 8; } catch (e) {}
+  console.log('[TVU] v1.0.1 b8 — hook actif, en attente de playlists .m3u8…');
   let loggedFirstM3u8 = false;
   function noteM3u8(url, kind) {
     state.seenM3u8++;
@@ -814,21 +874,39 @@
   }
 
   // ---------- Helpers ----------
+  const SEG_EXT_RE = /\.(ts|mp4)(?=[?#]|$)/i;
   const isM3U8Url = (u) => typeof u === 'string' && u.includes('.m3u8');
   const isTsUrl = (u) =>
-    typeof u === 'string' && u.includes('.ts') && !u.includes('.m3u8');
+    typeof u === 'string' && !u.includes('.m3u8') && SEG_EXT_RE.test(u);
+
+  // Base d'un segment (sans suffixe -muted / -unmuted), query/hash conservés.
+  function segmentVariants(u) {
+    if (!u) return [];
+    var m = /^([^?#]+)([?#].*)?$/.exec(u);
+    if (!m) return [u];
+    var path = m[1], tail = m[2] || '';
+    var extM = SEG_EXT_RE.exec(path);
+    if (!extM) return [u];
+    var root = path.slice(0, extM.index).replace(/-muted$/, '').replace(/-unmuted$/, '');
+    var ext = extM[0];
+    return [
+      root + ext + tail,
+      root + '-unmuted' + ext + tail,
+      root + '-muted' + ext + tail
+    ];
+  }
 
   function remuteUrl(unmutedUrl) {
     if (!unmutedUrl || unmutedUrl.includes('-muted')) return unmutedUrl;
-    return unmutedUrl.replace(/\.ts(?=\?|#|$)/, '-muted.ts');
+    return unmutedUrl.replace(/\.(ts|mp4)(?=[?#]|$)/i, '-muted.$1');
   }
 
   // Master ? contient #EXT-X-STREAM-INF (variants .m3u8) → NE PAS TOUCHER.
   const isMasterPlaylist = (text) => text.includes('#EXT-X-STREAM-INF');
   const isMediaPlaylist = (text) =>
-    text.includes('#EXTM3U') && (text.includes('#EXTINF') || text.includes('.ts'));
+    text.includes('#EXTM3U') && (text.includes('#EXTINF') || text.includes('.ts') || text.includes('.mp4'));
 
-  // Patch synchrone : uniquement les segments .ts (+ init URI .ts/.mp4), jamais .m3u8.
+  // Patch synchrone : uniquement les segments .ts/.mp4 (+ init URI), jamais .m3u8.
   function patchMediaPlaylistSync(text) {
     let restored = 0;
     const out = [];
@@ -848,8 +926,8 @@
         continue;
       }
       const t = line.trim();
-      // Ligne URI : ne réécrire que si c'est un segment .ts (avec ou sans query).
-      if (t.includes('.ts') && !t.includes('.m3u8')) {
+      // Ligne URI : ne réécrire que si c'est un segment .ts/.mp4 (avec ou sans query).
+      if (SEG_EXT_RE.test(t) && !t.includes('.m3u8')) {
         out.push(line.replace(/-muted/g, ''));
         restored++;
       } else {
@@ -873,6 +951,76 @@
     }
   }
 
+  // Twitch peut renvoyer un token VOD "SSAI" (vod_ssai_options.enabled) qui
+  // fait passer le player par /v1/vod/ avec des URLs opaques sans "-muted" :
+  // notre patch ne voit alors plus les segments mutés. On redemande le token
+  // avec platform "_" + sans Device-ID (comme TwitchNoSub / VOD Unmuter) pour
+  // obtenir la playlist VOD directe, tout en gardant la qualité du login.
+  function tvuHasSsaiToken(text) {
+    if (!text || text.indexOf('vod_ssai_options') === -1) return false;
+    try {
+      const parsed = JSON.parse(text);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      return items.some((it) => {
+        const val = it && it.data && it.data.videoPlaybackAccessToken &&
+          it.data.videoPlaybackAccessToken.value;
+        if (typeof val !== 'string') return false;
+        try {
+          const tok = JSON.parse(val);
+          return !!(tok && tok.vod_ssai_options && tok.vod_ssai_options.enabled);
+        } catch (e) { return false; }
+      });
+    } catch (e) { return false; }
+  }
+
+  async function tvuFetchDirectGql(input, init, url) {
+    const resp = await origFetch(input, init);
+    if (!resp.ok) return resp;
+    let text;
+    try { text = await resp.clone().text(); } catch (e) { return resp; }
+    if (!tvuHasSsaiToken(text)) return resp;
+    try {
+      const isReq = input instanceof Request;
+      let rawBody = init && typeof init.body === 'string' ? init.body : null;
+      if (!rawBody && isReq) rawBody = await input.clone().text();
+      if (!rawBody) return resp;
+      const parsed = JSON.parse(rawBody);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const op of items) {
+        if (!op || typeof op !== 'object') continue;
+        const isVodOp =
+          (op.variables && (op.variables.isVod || op.variables.vodID)) ||
+          (typeof op.operationName === 'string' && op.operationName.includes('PlaybackAccessToken')) ||
+          (typeof op.query === 'string' && op.query.includes('videoPlaybackAccessToken'));
+        if (!isVodOp) continue;
+        if (op.variables && typeof op.variables === 'object' && 'platform' in op.variables) {
+          op.variables.platform = '_';
+        }
+        if (typeof op.query === 'string') {
+          op.query = op.query.replace(/platform\s*:\s*["']web["']/g, 'platform: "_"');
+        }
+      }
+      const headers = new Headers(isReq ? input.headers : init && init.headers);
+      headers.delete('device-id');
+      headers.delete('x-device-id');
+      headers.delete('content-length');
+      const nextInit = { method: 'POST', headers, body: JSON.stringify(parsed) };
+      if (init && init.credentials) nextInit.credentials = init.credentials;
+      else if (isReq) nextInit.credentials = input.credentials;
+      if (init && init.mode) nextInit.mode = init.mode;
+      else if (isReq) nextInit.mode = input.mode;
+      const r2 = await origFetch(url, nextInit);
+      if (r2.ok) {
+        const t2 = await r2.clone().text();
+        if (!tvuHasSsaiToken(t2)) {
+          log('token VOD: SSAI contourné → playlist VOD directe');
+          return r2;
+        }
+      }
+    } catch (e) {}
+    return resp;
+  }
+
   window.fetch = async function (input, init) {
     const url = extractUrl(input);
     const method = (
@@ -881,54 +1029,50 @@
       'GET'
     ).toUpperCase();
 
+    if (state.enabled && method === 'POST' && url.indexOf('https://gql.twitch.tv/gql') === 0) {
+      return tvuFetchDirectGql(input, init, url);
+    }
+
     if (!state.enabled || method !== 'GET' || (!isM3U8Url(url) && !isTsUrl(url))) {
       return origFetch(input, init);
     }
 
-    // --- Segments .ts : filet de sécurité ---
-    // La playlist patchée pointe vers "517.ts". S'il est purgé (403) on rejoue
-    // "517-muted.ts" pour ne jamais freezer. Si OK, on laisse passer.
+    // --- Segments .ts/.mp4 : original, puis -unmuted, puis filet -muted ---
+    // La playlist patchée pointe vers "517.ts" (ou "517.mp4"). S'il est purgé
+    // (403/404) on tente la copie "-unmuted" (même audio d'origine), puis on
+    // rejoue "517-muted" pour ne jamais freezer. Si OK, on laisse passer.
     if (isTsUrl(url) && !url.includes('-muted')) {
       state.seenTs++;
       if (state.seenTs % 10 === 0) emitStats();
-      let r;
-      try {
-        r = await origFetch(input, init);
-      } catch (e) {
-        // Erreur réseau sur l'unmuted → dernier recours : tenter le muted.
-        const muted = remuteUrl(url);
-        if (muted !== url) {
-          try {
-            const r2 =
-              input instanceof Request
-                ? await origFetch(new Request(muted, input))
-                : await origFetch(muted, init);
-            if (r2.ok) {
-              state.fallbacks++;
-              emitStats();
-              log('fallback .ts (net-err)', url);
-              return r2;
-            }
-          } catch {}
+      const cands = segmentVariants(url);
+      let lastResp = null, lastErr = null;
+      for (let i = 0; i < cands.length; i++) {
+        const cand = cands[i];
+        let r;
+        try {
+          r =
+            cand === url
+              ? await origFetch(input, init)
+              : input instanceof Request
+                ? await origFetch(new Request(cand, input))
+                : await origFetch(cand, init);
+        } catch (e) {
+          lastErr = e;
+          continue;
         }
-        throw e;
+        if (r.ok) {
+          if (cand !== cands[0]) {
+            state.fallbacks++;
+            emitStats();
+            log('fallback segment', cand);
+          }
+          return r;
+        }
+        lastResp = r;
+        if (r.status !== 403 && r.status !== 404 && r.status !== 410) return r;
       }
-      if (r.ok || (r.status !== 403 && r.status !== 404)) return r;
-      const muted = remuteUrl(url);
-      if (muted === url) return r;
-      log('fallback .ts', r.status, url);
-      try {
-        const r2 =
-          input instanceof Request
-            ? await origFetch(new Request(muted, input))
-            : await origFetch(muted, init);
-        if (r2.ok) {
-          state.fallbacks++;
-          emitStats();
-          return r2;
-        }
-      } catch {}
-      return r;
+      if (lastResp) return lastResp;
+      throw lastErr || new Error('TVU segment fetch failed');
     }
 
     // --- Playlists .m3u8 : patch synchrone immédiat, zéro attente réseau ---
@@ -1024,31 +1168,42 @@
       if (state.seenTs % 10 === 0) emitStats();
       xhr.addEventListener('load', () => {
         try {
-          if ((xhr.status === 403 || xhr.status === 404) && !xhr.__tvu_retried) {
+          if ((xhr.status === 403 || xhr.status === 404 || xhr.status === 410) && !xhr.__tvu_retried) {
             xhr.__tvu_retried = true;
-            const muted = remuteUrl(url);
-            if (muted === url) return;
-            log('XHR fallback .ts', url);
-            state.fallbacks++;
-            emitStats();
-            const retry = new OrigXHR();
-            retry.open('GET', muted, true);
-            try {
-              retry.responseType = xhr.responseType;
-            } catch {}
-            retry.onload = () => {
-              try {
-                Object.defineProperty(xhr, 'response', { value: retry.response, configurable: true });
-                Object.defineProperty(xhr, 'status', { value: retry.status, configurable: true });
-                try {
-                  Object.defineProperty(xhr, 'responseText', { value: retry.responseText, configurable: true });
-                } catch {}
-              } catch {}
-              xhr.dispatchEvent(new Event('load'));
-              xhr.dispatchEvent(new Event('loadend'));
+            const cands = segmentVariants(url).filter((c) => c !== url);
+            if (!cands.length) return;
+            const tryNext = (i) => {
+              if (i >= cands.length) {
+                try { xhr.dispatchEvent(new Event('error')); } catch (e) {}
+                return;
+              }
+              const retry = new OrigXHR();
+              retry.open('GET', cands[i], true);
+              try { retry.responseType = xhr.responseType; } catch (e) {}
+              retry.onload = () => {
+                if (retry.status >= 200 && retry.status < 300) {
+                  state.fallbacks++;
+                  emitStats();
+                  log('XHR fallback segment', cands[i]);
+                  try {
+                    Object.defineProperty(xhr, 'response', { value: retry.response, configurable: true });
+                    Object.defineProperty(xhr, 'status', { value: retry.status, configurable: true });
+                    try {
+                      Object.defineProperty(xhr, 'responseText', { value: retry.responseText, configurable: true });
+                    } catch (e) {}
+                  } catch (e) {}
+                  xhr.dispatchEvent(new Event('load'));
+                  xhr.dispatchEvent(new Event('loadend'));
+                } else if (retry.status === 403 || retry.status === 404 || retry.status === 410) {
+                  tryNext(i + 1);
+                } else {
+                  xhr.dispatchEvent(new Event('error'));
+                }
+              };
+              retry.onerror = () => tryNext(i + 1);
+              retry.send();
             };
-            retry.onerror = () => xhr.dispatchEvent(new Event('error'));
-            retry.send();
+            tryNext(0);
           }
         } catch {}
       });
@@ -1083,14 +1238,24 @@
             if (state.enabled && workerPatchUrl && typeof src0 === 'string') {
               const abs = String(new URL(src0, location.href));
               const code = getWorkerSrcSync(abs.replace(/'/g, '%27'));
+              // Twitch crée désormais un petit worker blob:
+              //   importScripts('https://assets.twitch.tv/assets/amazon-ivs-wasmworker.min-*.js')
+              // Le code HLS n'est donc plus dans le source du Worker lui-même.
+              const isIvsBootstrap =
+                /importScripts\s*\(\s*['"][^'"]*(?:amazon-ivs|ivs[-_]?worker)[^'"]*\.js/i.test(code || '');
+              const looksPlayer =
+                isIvsBootstrap || /(m3u8|ext-x-stream-inf|\.(?:ts|mp4)\b)/i.test(code || '');
               if (
                 code && code.indexOf('__TVU_WPATCHED__') === -1 &&
-                /(m3u8|ext-x-stream-inf|\.ts\b)/i.test(code) &&
+                looksPlayer &&
                 !/importScripts\s*\(\s*['"]\./.test(code) &&
                 !/from\s+['"]\./.test(code)
               ) {
-                const wrapped =
-                  "importScripts('" + workerPatchUrl.replace(/'/g, '%27') + "');\n" + code;
+                const isModule = !!(args[1] && args[1].type === 'module');
+                const patchUrl = workerPatchUrl.replace(/'/g, '%27');
+                const wrapped = (isModule
+                  ? "import '" + patchUrl + "';\n"
+                  : "importScripts('" + patchUrl + "');\n") + code;
                 const blobUrl = URL.createObjectURL(
                   new Blob([wrapped], { type: 'text/javascript' })
                 );

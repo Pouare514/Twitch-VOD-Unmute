@@ -1,8 +1,9 @@
 /* Twitch VOD Unmute — patch worker IVS (portée worker, pas de DOM).
  * Injecté EN PREMIER dans le worker Amazon IVS via importScripts() préfixé
  * (même technique que TwitchNoSub/vaft : sous-classe window.Worker côté MAIN,
- * XHR synchrone du source blob:, nouveau Blob).
- * Ne traite que le HLS : playlists .m3u8 (master-safe) + fallback .ts.
+ * XHR synchrone du source, nouveau Blob).
+ * Ne traite que le HLS : playlists .m3u8 (master-safe) + segments .ts/.mp4
+ * (original, puis -unmuted, puis filet -muted).
  * Stats renvoyées au thread principal via BroadcastChannel (best-effort).
  */
 (function () {
@@ -10,7 +11,10 @@
   self.__TVU_WPATCHED__ = true;
 
   var wid = 'w' + Math.random().toString(36).slice(2);
-  var totals = { playlists: 0, restored: 0, fallbacks: 0, seenM3u8: 0, seenTs: 0, lastUrl: '' };
+  var totals = {
+    playlists: 0, restored: 0, fallbacks: 0, seenM3u8: 0, seenTs: 0,
+    lastUrl: '', ext: 'ts', init: null
+  };
   // Carte des plages mutées : ranges [{s,e,a,b}] (secondes + index),
   // failed {idx:1} (segments dont l'original est purgé → fallback muted),
   // segByUrl {absUrl: idx}, base (dossier variant), total (durée VOD).
@@ -22,29 +26,58 @@
   var bc = null;
   try { bc = new BroadcastChannel('tvu-w'); } catch (e) { bc = null; }
   function beacon() {
-    try { if (bc) bc.postMessage({ type: 'TVU_WSTATS', id: wid, stats: totals, ranges: ranges, failed: failed, base: variantBase, total: vodTotal }); } catch (e) {}
+    try {
+      if (bc) {
+        bc.postMessage({
+          type: 'TVU_WSTATS', id: wid, stats: totals,
+          ranges: ranges, failed: failed, base: variantBase, total: vodTotal,
+          ext: totals.ext, init: totals.init
+        });
+      }
+    } catch (e) {}
   }
 
+  var SEG_EXT_RE = /\.(ts|mp4)(?=[?#]|$)/i;
   function isM3U8(u) { return typeof u === 'string' && u.indexOf('.m3u8') !== -1; }
-  function isTs(u) {
-    return typeof u === 'string' && u.indexOf('.ts') !== -1 && u.indexOf('.m3u8') === -1;
+  function isSeg(u) {
+    return typeof u === 'string' && u.indexOf('.m3u8') === -1 && SEG_EXT_RE.test(u);
   }
-  function remute(u) {
-    if (!u || u.indexOf('-muted') !== -1) return u;
-    return u.replace(/\.ts(?=\?|#|$)/, '-muted.ts');
+  function noteExt(u) {
+    if (/\.mp4(?=[?#]|$)/i.test(u)) totals.ext = 'mp4';
+    else if (/\.ts(?=[?#]|$)/i.test(u)) totals.ext = 'ts';
   }
-  function bodily(resp, text) {
+  function segmentVariants(u) {
+    if (!u) return [];
+    var m = /^([^?#]+)([?#].*)?$/.exec(u);
+    if (!m) return [u];
+    var path = m[1], tail = m[2] || '';
+    var em = SEG_EXT_RE.exec(path);
+    if (!em) return [u];
+    var root = path.slice(0, em.index).replace(/-muted$/, '').replace(/-unmuted$/, '');
+    var ext = em[0];
+    return [
+      root + ext + tail,
+      root + '-unmuted' + ext + tail,
+      root + '-muted' + ext + tail
+    ];
+  }
+  function bodily(resp, text, status) {
     var h = {};
     try {
       var nh = new Headers(resp.headers);
       nh.delete('content-length');
       h = nh;
     } catch (e) {}
-    return new Response(text, { status: resp.status, statusText: resp.statusText, headers: h });
+    return new Response(text, {
+      status: status || resp.status,
+      statusText: resp.statusText,
+      headers: h
+    });
   }
   // Patch synchrone média uniquement : jamais de .m3u8 (le variant
   // "index-xxx.m3u8" sans -muted n'existe pas → 403 prouvé).
   // Construit aussi la carte temporelle (durées EXTINF cumulées) + segByUrl.
+  // Gère MPEG-TS (.ts) et fMP4 (.mp4, init-0.mp4 + fragments).
   function patchMedia(text, base) {
     var restored = 0;
     var out = [];
@@ -53,16 +86,21 @@
     var idx = 0; // index segment
     var cur = null; // plage mutée en cours {s,a}
     var newRanges = [];
+    var initM = /#EXT-X-MAP:[^\n]*URI="([^"]+)"/.exec(text);
+    if (initM) {
+      totals.init = initM[1];
+      if (/\.mp4(?=[?#]|$)/i.test(initM[1])) totals.ext = 'mp4';
+    }
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i];
       if (line.indexOf('-muted') === -1) {
         // Durées même des lignes non mutées (segments sains / commentaires)
-        if (line.charAt(0) !== '#' && line.replace(/^\s+|\s+$/g, '').indexOf('.ts') !== -1) {
+        if (line.charAt(0) !== '#' && isSeg(line.replace(/^\s+|\s+$/g, ''))) {
           var d0 = durOf(lines, i);
+          noteExt(line);
           try {
-            var au = absUrl(line, base);
-            segByUrl[au] = idx;
-            segByUrl[au.replace(/-muted/g, '')] = idx;
+            var vars0 = segmentVariants(absUrl(line, base));
+            for (var v0 = 0; v0 < vars0.length; v0++) segByUrl[vars0[v0]] = idx;
           } catch (e) {}
           if (cur) { newRanges.push({ s: cur.s, e: t, a: cur.a, b: idx - 1 }); cur = null; }
           t += d0; idx++;
@@ -78,13 +116,13 @@
         continue;
       }
       var tr = line.replace(/^\s+|\s+$/g, '');
-      if (tr.indexOf('.ts') !== -1 && tr.indexOf('.m3u8') === -1) {
+      if (isSeg(tr)) {
         var d = durOf(lines, i);
+        noteExt(tr);
         try {
-            var au = absUrl(line, base);
-            segByUrl[au] = idx;
-            segByUrl[au.replace(/-muted/g, '')] = idx;
-          } catch (e) {}
+          var vars1 = segmentVariants(absUrl(line, base));
+          for (var v1 = 0; v1 < vars1.length; v1++) segByUrl[vars1[v1]] = idx;
+        } catch (e) {}
         if (!cur) cur = { s: t, a: idx };
         out.push(line.replace(/-muted/g, ''));
         restored++;
@@ -115,31 +153,59 @@
     try {
       method = ((opt && opt.method) || (input instanceof Request && input.method) || 'GET').toUpperCase();
     } catch (e) {}
-    if (method !== 'GET' || (!isM3U8(url) && !isTs(url))) {
+    if (method !== 'GET' || (!isM3U8(url) && !isSeg(url))) {
       return oldFetch.apply(this, arguments);
     }
 
-    // --- Segments .ts : si l'unmuted est purgé (403/404), rejoue le muted ---
-    if (isTs(url) && url.indexOf('-muted') === -1) {
+    // --- Segments .ts/.mp4 : original, -unmuted, puis filet -muted ---
+    if (isSeg(url) && url.indexOf('-muted') === -1) {
       totals.seenTs++; segN++;
       if (segN % 20 === 0) beacon();
-      return oldFetch.apply(this, arguments).then(function (r) {
-        if (r.ok || (r.status !== 403 && r.status !== 404)) return r;
-        var muted = remute(url);
-        if (muted === url) return r;
-        var p = (input instanceof Request) ? oldFetch(new Request(muted, input)) : oldFetch(muted, opt);
-        return p.then(function (r2) {
-          if (r2.ok) {
-            totals.fallbacks++;
-            var fi = segByUrl[url];
-            if (fi === undefined) { try { fi = segByUrl[url.split('?')[0].split('#')[0]]; } catch (e) {} }
-            if (fi !== undefined) failed[fi] = 1; // original purgé → reste muet
-            beacon();
-            return r2;
+      var cands = segmentVariants(url);
+      var firstArgs = arguments;
+      var lastResp = null, lastErr = null;
+      function callFetch(cand, first) {
+        if (first && cand === url) return oldFetch.apply(self, firstArgs);
+        if (input instanceof Request) return oldFetch(new Request(cand, input));
+        return oldFetch(cand, opt);
+      }
+      function tryAt(i) {
+        if (i >= cands.length) {
+          if (lastResp) return Promise.resolve(lastResp);
+          return Promise.reject(lastErr || new Error('TVU fetch failed'));
+        }
+        var cand = cands[i];
+        var p;
+        try { p = callFetch(cand, i === 0); }
+        catch (e) { lastErr = e; return tryAt(i + 1); }
+        return Promise.resolve(p).then(function (r) {
+          if (r.ok) {
+            if (i > 0) {
+              totals.fallbacks++;
+              // Uniquement le filet muet = original purgé (pastille rouge).
+              if (cand.indexOf('-muted') !== -1) {
+                var fi = segByUrl[url];
+                if (fi === undefined) {
+                  try {
+                    var clean = url.split('?')[0].split('#')[0];
+                    fi = segByUrl[clean];
+                  } catch (e) {}
+                }
+                if (fi !== undefined) failed[fi] = 1;
+              }
+              beacon();
+            }
+            return r;
           }
+          lastResp = r;
+          if (r.status === 403 || r.status === 404 || r.status === 410) return tryAt(i + 1);
           return r;
-        }, function () { return r; });
-      });
+        }, function (err) {
+          lastErr = err;
+          return tryAt(i + 1);
+        });
+      }
+      return tryAt(0);
     }
 
     // --- Playlists .m3u8 : patch optimiste immédiat ---
@@ -150,12 +216,18 @@
         var clone = null;
         try { clone = resp.clone(); } catch (e) {}
         return resp.text().then(function (text) {
+          // Master (variants) → intact : ne jamais écraser variantBase avec
+          // l'URL usher du master (sinon les téléchargements pointent au mauvais endroit).
+          if (text.indexOf('#EXTM3U') === -1 ||
+              text.indexOf('#EXT-X-STREAM-INF') !== -1) {
+            beacon();
+            if (clone) return clone;
+            return bodily(resp, text);
+          }
           var mt = /#EXT-X-TWITCH-TOTAL-SECS:([\d.]+)/.exec(text);
           if (mt) vodTotal = parseFloat(mt[1]) || vodTotal;
           try { variantBase = url.slice(0, url.lastIndexOf('/') + 1); } catch (e) {}
-          if (text.indexOf('#EXTM3U') === -1 ||
-              text.indexOf('#EXT-X-STREAM-INF') !== -1 || // master → intact
-              text.indexOf('-muted') === -1) {
+          if (text.indexOf('-muted') === -1) {
             beacon();
             if (clone) return clone;
             return bodily(resp, text);

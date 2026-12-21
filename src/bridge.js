@@ -9,6 +9,18 @@
   const CFG = 'TVU_CONFIG';
   const STATS = 'TVU_STATS';
 
+  const workerPatchUrl = chrome.runtime.getURL('src/worker-patch.js');
+
+  // Publié SYNCHRONEMENT dans le DOM (attribut partagé entre mondes) : le
+  // monde MAIN lit l'URL du patch avant même le premier Worker IVS, sans
+  // dépendre de localStorage (qui peut lever SecurityError dans une iframe).
+  try {
+    if (document.documentElement) {
+      document.documentElement.setAttribute('data-tvu-patch-url', workerPatchUrl);
+    }
+  } catch {}
+  try { localStorage.setItem('tvu_patch_url', workerPatchUrl); } catch {}
+
   // Pousse la config + l'URL du patch worker vers le monde MAIN.
   async function pushConfig() {
     try {
@@ -16,15 +28,19 @@
         'enabled',
         'debug'
       ]);
-      const workerPatchUrl = chrome.runtime.getURL('src/worker-patch.js');
       // Partagé aussi via localStorage (lu SYNCHRONEMENT par le monde MAIN,
       // avant même l'arrivée de l'événement — le worker IVS est créé tôt).
       try { localStorage.setItem('tvu_patch_url', workerPatchUrl); } catch {}
+      try {
+        if (document.documentElement) {
+          document.documentElement.setAttribute('data-tvu-patch-url', workerPatchUrl);
+        }
+      } catch {}
       window.dispatchEvent(
         new CustomEvent(CFG, { detail: { enabled, debug, workerPatchUrl } })
       );
     } catch {
-      window.dispatchEvent(new CustomEvent(CFG, { detail: { enabled: true } }));
+      window.dispatchEvent(new CustomEvent(CFG, { detail: { enabled: true, workerPatchUrl } }));
     }
   }
 
