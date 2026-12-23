@@ -9,7 +9,7 @@ Quand Twitch coupe un passage pour raisons de droits d'auteur, il remplace les s
 - **Restauration automatique** : les passages récupérables rejouent leur audio d'origine, sans action.
 - **Marqueurs sur la barre de lecture** : fine bande verte (récupéré) / rouge (toujours muet), sans gêner le lecteur.
 - **Bouton natif à côté de « Share »** (`🔊 90/90`) : ouvre le panneau (état, progression, interrupteur).
-- **Sauvegarde `.ts` / `.mp4` locale** : chaque plage récupérée se télécharge en un fichier lisible dans VLC.
+- **Sauvegarde `.ts` / `.mp4` locale** : chaque plage récupérée se télécharge en un fichier lisible dans VLC (8 segments en parallèle).
 
 ## Installation (Chrome / Edge / Brave)
 
@@ -34,8 +34,10 @@ Aucune dépendance, aucun build, aucune clé à configurer.
 
 - Le lecteur Twitch charge le HLS dans un **Dedicated Worker** (Amazon IVS, blob:, parfois un simple bootstrap `importScripts(...)`). L'extension sous-classe `window.Worker` : XHR synchrone du source, préfixe `importScripts(worker-patch.js)`, nouveau Blob. Repli natif si refus.
 - **Master SAFE** : si la playlist contient `#EXT-X-STREAM-INF`, on ne touche à rien (la variante non-mutée n'existe pas → `403`).
-- **Patch média synchrone** : `*-muted.ts` / `*-muted.mp4` → nom d'origine, jamais les `.m3u8`. Zéro attente réseau.
-- **Filet anti-freeze** : si un segment restauré répond `403/404` (purgé), la copie `-unmuted` puis la version muette sont rejouées à la volée — le lecteur ne plante jamais.
+- **Token VOD direct** : la requête GQL `PlaybackAccessToken` est forcée en `platform: "_"` (sans Device-ID) pour contourner les playlists SSAI tokenisées `/v1/vod/` aux URLs opaques qui cachent les segments mutés.
+- **Patch média synchrone** : `*-muted.ts/.mp4` et `*-unmuted.ts/.mp4` → nom d'origine, jamais les `.m3u8`. Zéro attente réseau.
+- **Filet anti-freeze** : si un segment restauré répond `403/404` (purgé), la copie `-unmuted`, puis l'original `audio_only` récupéré via le service worker (sans en-tête `Origin`, car le CDN Twitch le refuse au player) et réinjecté dans le segment vidéo (splicing MPEG-TS), puis la version muette sont rejoués à la volée — le lecteur ne plante jamais.
+- **Longues VOD** : les replis sont tentés en parallèle (et les 403 mémorisés), pour ne pas empiler les attentes sur chaque segment muté.
 
 ## Confidentialité
 
@@ -50,10 +52,10 @@ Tout se passe dans le navigateur : interception, carte des plages, téléchargem
 
 ```
 manifest.json          Manifeste MV3 (content-scripts MAIN + isolé, service worker)
-src/injected.js        Hook page : Worker IVS, timeline, panneau natif, téléchargements
-src/worker-patch.js    Patch HLS dans le worker IVS + carte des plages
-src/bridge.js          Relais monde isolé : config, stockage persistant
-src/background.js      Service worker : réinjection des scripts au besoin
+src/injected.js        Hook page : Worker IVS, token VOD direct, timeline, panneau natif, téléchargements
+src/worker-patch.js    Patch HLS dans le worker IVS + splicing audio_only + carte des plages
+src/bridge.js          Relais monde isolé : config, proxy audio_only, stockage persistant
+src/background.js      Service worker : réinjection des scripts + fetch audio_only sans Origin
 icons/                 Icônes de l'extension
 ```
 

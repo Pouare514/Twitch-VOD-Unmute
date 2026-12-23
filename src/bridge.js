@@ -71,6 +71,30 @@
     chrome.storage.sync.set({ enabled: !!en }).catch(() => {});
   });
 
+  // Proxy audio_only : le worker (MAIN) demande un original via un events
+  // window, le bridge relaie au service worker qui fetch sans en-tête Origin.
+  window.addEventListener('TVU_AUDIO_REQ', (ev) => {
+    const d = ev && ev.detail;
+    if (!d || !d.id || !Array.isArray(d.urls) || !d.urls.length) return;
+    const done = (resp) => {
+      try {
+        window.dispatchEvent(new CustomEvent('TVU_AUDIO_RES', {
+          detail: {
+            id: d.id,
+            ok: !!(resp && resp.ok),
+            status: (resp && resp.status) || 0,
+            b64: (resp && resp.b64) || null
+          }
+        }));
+      } catch (e) {}
+    };
+    try {
+      chrome.runtime.sendMessage({ type: 'TVU_AUDIO_FETCH', urls: d.urls.slice(0, 2) })
+        .then(done)
+        .catch(() => done(null));
+    } catch (e) { done(null); }
+  });
+
   // Stats : page -> storage (persistance + diagnostic).
   window.addEventListener(STATS, (ev) => {
     const s = ev.detail;

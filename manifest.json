@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Twitch VOD Unmute",
   "short_name": "TVU",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "description": "Restaure l'audio des VODs Twitch coupé (muted) en réécrivant le manifeste HLS (.m3u8) et en restaurant les segments .ts/.mp4 d'origine encore présents sur le CDN.",
   "minimum_chrome_version": "111",
   "icons": {

@@ -19,6 +19,7 @@
     playlists: 0,
     restored: 0,
     fallbacks: 0,
+    splices: 0,
     lastUrl: '',
     seenM3u8: 0, // compteurs diagnostic v1.3 : le hook voit-il le trafic ?
     seenTs: 0,
@@ -47,15 +48,15 @@
   // Fusionne les compteurs MAIN + workers (le HLS passe par le worker IVS).
   function emitStats() {
     var p = state.playlists, r = state.restored, f = state.fallbacks,
-        sm = state.seenM3u8, st = state.seenTs, lu = state.lastUrl;
+        spl = state.splices, sm = state.seenM3u8, st = state.seenTs, lu = state.lastUrl;
     for (var k in state.workers) {
       var w = state.workers[k] || {};
       p += w.playlists || 0; r += w.restored || 0; f += w.fallbacks || 0;
-      sm += w.seenM3u8 || 0; st += w.seenTs || 0;
+      spl += w.splices || 0; sm += w.seenM3u8 || 0; st += w.seenTs || 0;
       if (w.lastUrl) lu = w.lastUrl;
     }
     const s = {
-      playlists: p, restored: r, fallbacks: f, lastUrl: lu,
+      playlists: p, restored: r, fallbacks: f, splices: spl, lastUrl: lu,
       seenM3u8: sm, seenTs: st
     };
     window.__TVU_STATS__ = s;
@@ -68,12 +69,31 @@
     var tvuBC = new BroadcastChannel('tvu-w');
     tvuBC.onmessage = function (ev) {
       var d = ev && ev.data;
+      if (d && d.type === 'TVU_AUDIO_FETCH_REQ' && d.id && d.urls && d.urls.length) {
+        try {
+          window.dispatchEvent(new CustomEvent('TVU_AUDIO_REQ', { detail: { id: d.id, urls: d.urls } }));
+        } catch (e) {}
+        return;
+      }
       if (!d || d.type !== 'TVU_WSTATS' || !d.id || !d.stats) return;
       state.workers[d.id] = d.stats;
       try { state.wSeen = Math.max(state.wSeen || 0, d.stats.seenM3u8 || 0); } catch (e) {}
       mergeTimeline(d);
       emitStats();
     };
+    window.addEventListener('TVU_AUDIO_RES', function (ev) {
+      var d = ev && ev.detail;
+      if (!d || !d.id || !tvuBC) return;
+      try {
+        tvuBC.postMessage({
+          type: 'TVU_AUDIO_FETCH_RES',
+          id: d.id,
+          ok: !!d.ok,
+          status: d.status || 0,
+          b64: d.b64 || null
+        });
+      } catch (e) {}
+    });
   } catch (e) {}
 
   // ---------- Timeline VOD (v1.5) ----------
@@ -671,7 +691,7 @@
           .catch(function () { return null; })
       : Promise.resolve(null);
     var pool = [];
-    for (var w = 0; w < Math.min(4, total); w++) pool.push(worker());
+    for (var w = 0; w < Math.min(8, total); w++) pool.push(worker());
     return Promise.all(pool).then(function () {
       return initPromise.then(function (initBuf) {
         var bufs = [], okIdx = [];
@@ -859,8 +879,8 @@
 
   // v1.3 : un log unique même sans debug, pour prouver l'armement dans la console.
   // Version exposée (vérifiable en console : window.__TVU_VERSION__).
-  try { window.__TVU_VERSION__ = '1.0.1'; window.__TVU_BUILD__ = 8; } catch (e) {}
-  console.log('[TVU] v1.0.1 b8 — hook actif, en attente de playlists .m3u8…');
+  try { window.__TVU_VERSION__ = '1.0.3'; window.__TVU_BUILD__ = 10; } catch (e) {}
+  console.log('[TVU] v1.0.3 b10 — hook actif, en attente de playlists .m3u8…');
   let loggedFirstM3u8 = false;
   function noteM3u8(url, kind) {
     state.seenM3u8++;
@@ -903,22 +923,28 @@
 
   // Master ? contient #EXT-X-STREAM-INF (variants .m3u8) → NE PAS TOUCHER.
   const isMasterPlaylist = (text) => text.includes('#EXT-X-STREAM-INF');
+  const SEG_MARK_RE = /-(?:muted|unmuted)\.(?:ts|mp4)(?=[?#\r\n]|$)/i;
+  const hasSegMark = (text) => SEG_MARK_RE.test(text || '');
+  const stripSegMark = (line) =>
+    line.replace(/-(?:muted|unmuted)(?=\.(?:ts|mp4)(?=[?#\r\n]|$))/gi, '');
   const isMediaPlaylist = (text) =>
     text.includes('#EXTM3U') && (text.includes('#EXTINF') || text.includes('.ts') || text.includes('.mp4'));
 
   // Patch synchrone : uniquement les segments .ts/.mp4 (+ init URI), jamais .m3u8.
+  // Gère aussi les lignes "-unmuted.ts/.mp4" (playlist brute Twitch où les
+  // passages mutés sont nommés ainsi) comme des segments mutés.
   function patchMediaPlaylistSync(text) {
     let restored = 0;
     const out = [];
     for (const line of text.split('\n')) {
-      if (!line.includes('-muted')) {
+      if (!hasSegMark(line)) {
         out.push(line);
         continue;
       }
       if (line.startsWith('#')) {
         // #EXT-X-MAP:URI="init-muted.mp4" / KEY etc. — jamais de .m3u8 ici.
-        if (/URI="[^"]*-muted[^"]*\.(ts|mp4)/.test(line)) {
-          out.push(line.replace(/-muted/g, ''));
+        if (/URI="[^"]*(?:-muted|-unmuted)[^"]*\.(ts|mp4)/.test(line)) {
+          out.push(stripSegMark(line));
           restored++;
         } else {
           out.push(line);
@@ -928,7 +954,7 @@
       const t = line.trim();
       // Ligne URI : ne réécrire que si c'est un segment .ts/.mp4 (avec ou sans query).
       if (SEG_EXT_RE.test(t) && !t.includes('.m3u8')) {
-        out.push(line.replace(/-muted/g, ''));
+        out.push(stripSegMark(line));
         restored++;
       } else {
         out.push(line); // variant .m3u8 du master → intact
@@ -953,72 +979,60 @@
 
   // Twitch peut renvoyer un token VOD "SSAI" (vod_ssai_options.enabled) qui
   // fait passer le player par /v1/vod/ avec des URLs opaques sans "-muted" :
-  // notre patch ne voit alors plus les segments mutés. On redemande le token
-  // avec platform "_" + sans Device-ID (comme TwitchNoSub / VOD Unmuter) pour
-  // obtenir la playlist VOD directe, tout en gardant la qualité du login.
-  function tvuHasSsaiToken(text) {
-    if (!text || text.indexOf('vod_ssai_options') === -1) return false;
+  // notre patch ne voit alors plus les segments mutés. On réécrit donc la
+  // requête GQL du token AVANT l'envoi : platform "_" + sans Device-ID (comme
+  // TwitchNoSub / VOD Unmuter) → playlist VOD directe, login/qualité préservés.
+  function tvuRewriteGqlBody(rawBody) {
     try {
-      const parsed = JSON.parse(text);
+      const parsed = JSON.parse(rawBody);
       const items = Array.isArray(parsed) ? parsed : [parsed];
-      return items.some((it) => {
-        const val = it && it.data && it.data.videoPlaybackAccessToken &&
-          it.data.videoPlaybackAccessToken.value;
-        if (typeof val !== 'string') return false;
-        try {
-          const tok = JSON.parse(val);
-          return !!(tok && tok.vod_ssai_options && tok.vod_ssai_options.enabled);
-        } catch (e) { return false; }
-      });
-    } catch (e) { return false; }
+      let touched = false;
+      for (const op of items) {
+        if (!op || typeof op !== 'object') continue;
+        const v = op.variables;
+        const isVodOp = !!(v && (
+          v.isVod === true ||
+          v.vodID ||
+          (v.isLive === false && typeof v.id === 'string' &&
+            typeof op.query === 'string' && op.query.includes('videoPlaybackAccessToken'))
+        ));
+        if (!isVodOp) continue;
+        if (op.variables && typeof op.variables === 'object' && 'platform' in op.variables) {
+          op.variables.platform = '_';
+          touched = true;
+        }
+        if (typeof op.query === 'string' && /platform\s*:\s*["']web["']/.test(op.query)) {
+          op.query = op.query.replace(/platform\s*:\s*["']web["']/g, 'platform: "_"');
+          touched = true;
+        }
+      }
+      return touched ? JSON.stringify(parsed) : null;
+    } catch (e) {
+      return null;
+    }
   }
 
   async function tvuFetchDirectGql(input, init, url) {
-    const resp = await origFetch(input, init);
-    if (!resp.ok) return resp;
-    let text;
-    try { text = await resp.clone().text(); } catch (e) { return resp; }
-    if (!tvuHasSsaiToken(text)) return resp;
     try {
       const isReq = input instanceof Request;
       let rawBody = init && typeof init.body === 'string' ? init.body : null;
       if (!rawBody && isReq) rawBody = await input.clone().text();
-      if (!rawBody) return resp;
-      const parsed = JSON.parse(rawBody);
-      const items = Array.isArray(parsed) ? parsed : [parsed];
-      for (const op of items) {
-        if (!op || typeof op !== 'object') continue;
-        const isVodOp =
-          (op.variables && (op.variables.isVod || op.variables.vodID)) ||
-          (typeof op.operationName === 'string' && op.operationName.includes('PlaybackAccessToken')) ||
-          (typeof op.query === 'string' && op.query.includes('videoPlaybackAccessToken'));
-        if (!isVodOp) continue;
-        if (op.variables && typeof op.variables === 'object' && 'platform' in op.variables) {
-          op.variables.platform = '_';
-        }
-        if (typeof op.query === 'string') {
-          op.query = op.query.replace(/platform\s*:\s*["']web["']/g, 'platform: "_"');
-        }
-      }
+      const rewritten = rawBody ? tvuRewriteGqlBody(rawBody) : null;
+      if (!rewritten) return origFetch(input, init);
       const headers = new Headers(isReq ? input.headers : init && init.headers);
       headers.delete('device-id');
       headers.delete('x-device-id');
       headers.delete('content-length');
-      const nextInit = { method: 'POST', headers, body: JSON.stringify(parsed) };
-      if (init && init.credentials) nextInit.credentials = init.credentials;
-      else if (isReq) nextInit.credentials = input.credentials;
-      if (init && init.mode) nextInit.mode = init.mode;
-      else if (isReq) nextInit.mode = input.mode;
-      const r2 = await origFetch(url, nextInit);
-      if (r2.ok) {
-        const t2 = await r2.clone().text();
-        if (!tvuHasSsaiToken(t2)) {
-          log('token VOD: SSAI contourné → playlist VOD directe');
-          return r2;
-        }
-      }
-    } catch (e) {}
-    return resp;
+      const nextInit = { method: 'POST', headers, body: rewritten };
+      nextInit.credentials = (init && init.credentials) || (isReq && input.credentials) || 'include';
+      nextInit.mode = (init && init.mode) || (isReq && input.mode) || 'cors';
+      const sig = (init && init.signal) || (isReq && input.signal);
+      if (sig) nextInit.signal = sig;
+      log('token VOD: requête GQL forcée en playlist directe (platform _)');
+      return origFetch(url, nextInit);
+    } catch (e) {
+      return origFetch(input, init);
+    }
   }
 
   window.fetch = async function (input, init) {
@@ -1099,7 +1113,7 @@
       }
       // Master (variants) → intact, sinon le player 403 sur index-xxx.m3u8.
       if (isMasterPlaylist(text)) return clone;
-      if (!isMediaPlaylist(text) || !text.includes('-muted')) return clone;
+      if (!isMediaPlaylist(text) || !hasSegMark(text)) return clone;
 
       const { text: patched, restored } = patchMediaPlaylistSync(text);
       if (restored > 0) {
@@ -1143,7 +1157,7 @@
           if (xhr.status !== 200 || typeof xhr.responseText !== 'string') return;
           noteM3u8(url, 'xhr');
           const text = xhr.responseText;
-          if (!text.includes('-muted') || isMasterPlaylist(text)) return;
+          if (!hasSegMark(text) || isMasterPlaylist(text)) return;
           if (!isMediaPlaylist(text)) return;
           const { text: patched, restored } = patchMediaPlaylistSync(text);
           if (restored > 0 && patched !== text) {
